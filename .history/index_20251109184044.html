@@ -1,0 +1,1385 @@
+<!DOCTYPE html> 
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>The ChitraHarsha Ãgni - High-Tech Cookware</title>
+
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+
+    <!-- Google Font (Inter) -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide-react@latest/dist/umd/lucide.min.js"></script>
+
+    <!-- Firebase SDKs -->
+    <script type="module">
+        // Import Firebase modules
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { 
+            getAuth, 
+            signInWithCustomToken, 
+            signInAnonymously, 
+            onAuthStateChanged,
+            createUserWithEmailAndPassword,
+            signInWithEmailAndPassword,
+            signOut,
+            setPersistence,
+            browserLocalPersistence
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { 
+            getFirestore, 
+            doc, 
+            getDoc, 
+            setDoc, 
+            addDoc, 
+            collection, 
+            onSnapshot, 
+            query, 
+            where,
+            getDocs,
+            setLogLevel
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // --- GLOBAL VARIABLES ---
+        let app, auth, db;
+        let userId = null;
+        let isAuthReady = false;
+        let currentChatId = null; // For AI chat
+        let messageHistory = []; // For AI chat
+        let unsubscribeListeners = []; // To clean up listeners on logout
+
+        // --- FIREBASE CONFIG & APP ID (MANDATORY) ---
+        const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-cookware-app';
+
+        // --- API & MODEL CONFIG ---
+        const GEMINI_MODEL = 'gemini-2.5-flash-preview-09-2025';
+        const API_KEY = ""; // Leave as-is, Canvas will handle it
+        const API_URL = `https://generativelace.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${API_KEY}`;
+        const AI_SYSTEM_PROMPT = "You are 'Ãgni', an AI assistant for The ChitraHarshaVPK Ventures' high-tech cookware platform. You specialize in cookware technology, material science, culinary arts, and AI-driven kitchen solutions. You must adhere to Indian government guidelines and promote the 'Made in India' initiative. Your tone is futuristic, helpful, and professional. Always provide grounded, factual information.";
+
+        // --- TAILWIND CONFIG ---
+        tailwind.config = {
+            theme: {
+                extend: {
+                    fontFamily: {
+                        inter: ['Inter', 'sans-serif'],
+                    },
+                    colors: {
+                        'brand-primary': '#4f46e5', // Indigo
+                        'brand-secondary': '#ec4899', // Pink
+                    },
+                    boxShadow: {
+                        'glow-primary': '0 0 15px 5px rgba(79, 70, 229, 0.4)',
+                        'glow-secondary': '0 0 15px 5px rgba(236, 72, 153, 0.4)',
+                    }
+                },
+            },
+        };
+
+        // --- HELPER FUNCTIONS ---
+
+        /**
+         * Shows a custom modal message. Replaces alert().
+         * @param {string} title - The title of the modal.
+         * @param {string} message - The message content.
+         */
+        function showModal(title, message) {
+            const modal = document.getElementById('message-modal');
+            document.getElementById('modal-title').textContent = title;
+            document.getElementById('modal-message').textContent = message;
+            modal.classList.remove('hidden');
+        }
+
+        /**
+         * Closes the custom modal.
+         */
+        function closeModal() {
+            document.getElementById('message-modal').classList.add('hidden');
+        }
+
+        /**
+         * Shows a modal for viewing static content (Blogs, Privacy, etc.)
+         * @param {string} title - The title for the viewer.
+         * @param {string} content - The HTML content to display.
+         */
+        function showPageViewer(title, content) {
+            const modal = document.getElementById('page-viewer-modal');
+            document.getElementById('page-viewer-title').textContent = title;
+            document.getElementById('page-viewer-content').innerHTML = content.replace(/\n/g, '<br><br>');
+            modal.classList.remove('hidden');
+        }
+
+        /**
+         * Closes the page viewer modal.
+         */
+        function closePageViewer() {
+            document.getElementById('page-viewer-modal').classList.add('hidden');
+        }
+
+        /**
+         * Handles page navigation by showing/hiding content divs.
+         * @param {string} pageId - The ID of the page to show.
+         */
+        function navigateTo(pageId) {
+            const pages = document.querySelectorAll('.page-content');
+            pages.forEach(page => page.classList.add('hidden'));
+            
+            const activePage = document.getElementById(pageId);
+            if (activePage) {
+                activePage.classList.remove('hidden');
+            } else {
+                document.getElementById('home-page').classList.remove('hidden');
+            }
+
+            // Close mobile menu on navigation
+            const mobileMenu = document.getElementById('mobile-menu');
+            mobileMenu.classList.add('hidden');
+        }
+
+        /**
+         * Toggles the mobile navigation menu.
+         */
+        function toggleMobileMenu() {
+            const mobileMenu = document.getElementById('mobile-menu');
+            mobileMenu.classList.toggle('hidden');
+        }
+
+        /**
+         * Renders Lucide icons on the page.
+         */
+        function renderIcons() {
+            if (window.lucide) {
+                window.lucide.createIcons();
+            }
+        }
+
+        /**
+         * Cleans up all active Firestore listeners.
+         */
+        function cleanupListeners() {
+            unsubscribeListeners.forEach(unsubscribe => unsubscribe());
+            unsubscribeListeners = [];
+        }
+
+        // --- FIREBASE AUTHENTICATION ---
+
+        /**
+         * Initializes Firebase and sets up auth state listener.
+         */
+        async function initializeFirebase() {
+            try {
+                app = initializeApp(firebaseConfig);
+                auth = getAuth(app);
+                db = getFirestore(app);
+                setLogLevel('debug'); // Enable detailed Firebase logs
+
+                // Set auth persistence
+                await setPersistence(auth, browserLocalPersistence);
+
+                setupAuthListener();
+            } catch (error) {
+                console.error("Firebase Initialization Error:", error);
+                showModal("Initialization Error", "Failed to connect to Firebase. Please check your configuration.");
+            }
+        }
+
+        /**
+         * Listens for changes in authentication state.
+         */
+        function setupAuthListener() {
+            onAuthStateChanged(auth, async (user) => {
+                if (user) {
+                    // User is signed in
+                    userId = user.uid;
+                    isAuthReady = true;
+                    console.log("User signed in:", userId);
+                    updateUIForUser(user);
+                    await fetchUserProfile(user);
+                    // Start fetching data now that we are authenticated
+                    fetchTechCategories();
+                    fetchBlogPosts();
+                } else {
+                    // User is signed out, or auth state is initializing
+                    console.log("User signed out or not yet loaded.");
+                    cleanupListeners(); // Stop listening to data
+                    updateUIForGuest();
+                    userId = null;
+                    isAuthReady = false;
+
+                    // Try to sign in with custom token if available, otherwise anonymously
+                    try {
+                        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                            console.log("Attempting sign in with custom token...");
+                            await signInWithCustomToken(auth, __initial_auth_token);
+                        } else {
+                            console.log("Attempting anonymous sign in...");
+                            await signInAnonymously(auth);
+                        }
+                    } catch (error) {
+                        console.error("Anonymous/Custom Sign-In Error:", error);
+                        isAuthReady = true; // Mark as ready even if anon sign-in fails, to allow public data fetch
+                        fetchTechCategories();
+                        fetchBlogPosts();
+                    }
+                }
+            });
+        }
+
+        /**
+         * Handles new user registration.
+         */
+        async function handleRegister(event) {
+            event.preventDefault();
+            const email = document.getElementById('register-email').value;
+            const password = document.getElementById('register-password').value;
+            const confirmPassword = document.getElementById('register-confirm-password').value;
+            const jobRole = document.getElementById('register-job-role').value;
+
+            if (password !== confirmPassword) {
+                showModal("Registration Error", "Passwords do not match.");
+                return;
+            }
+
+            if (!jobRole) {
+                showModal("Registration Error", "Please select a job role/department.");
+                return;
+            }
+
+            try {
+                const userCredential = await createUserWithEmailAndPassword(auth, email, password);
+                const user = userCredential.user;
+                
+                // Save additional user info to Firestore
+                const userProfile = {
+                    email: user.email,
+                    jobRole: jobRole,
+                    createdAt: new Date().toISOString()
+                };
+                
+                const userDocRef = doc(db, `artifacts/${appId}/users/${user.uid}/profile`, 'data');
+                await setDoc(userDocRef, userProfile);
+                
+                showModal("Registration Successful", `Welcome, ${user.email}! You are now logged in.`);
+                navigateTo('home-page');
+                document.getElementById('auth-form-register').reset();
+
+            } catch (error) {
+                console.error("Registration Error:", error);
+                showModal("Registration Error", error.message);
+            }
+        }
+
+        /**
+         * Handles user login.
+         */
+        async function handleLogin(event) {
+            event.preventDefault();
+            const email = document.getElementById('login-email').value;
+            const password = document.getElementById('login-password').value;
+
+            try {
+                await signInWithEmailAndPassword(auth, email, password);
+                showModal("Login Successful", "Welcome back!");
+                navigateTo('home-page');
+                document.getElementById('auth-form-login').reset();
+            } catch (error) {
+                console.error("Login Error:", error);
+                showModal("Login Error", error.message);
+            }
+        }
+
+        /**
+         * Handles user logout.
+         */
+        async function handleLogout() {
+            try {
+                await signOut(auth);
+                console.log("User signed out successfully.");
+                navigateTo('home-page');
+            } catch (error) {
+                console.error("Logout Error:", error);
+                showModal("Logout Error", error.message);
+            }
+        }
+        
+        /**
+         * Fetches and displays the user's profile information.
+         */
+        async function fetchUserProfile(user) {
+            const userStatusEl = document.getElementById('user-status');
+            const userStatusMobileEl = document.getElementById('user-status-mobile-content');
+
+            if (user.isAnonymous) {
+                const guestHTML = `
+                    <span class="text-sm text-gray-400">Welcome, Guest</span>
+                    <button id="logout-button" class="ml-4 text-sm font-medium text-brand-secondary hover:text-pink-400">Logout</button>
+                `;
+                userStatusEl.innerHTML = guestHTML;
+                userStatusMobileEl.innerHTML = guestHTML;
+                // Re-bind click listener
+                userStatusEl.querySelector('#logout-button').onclick = handleLogout;
+                userStatusMobileEl.querySelector('#logout-button').onclick = handleLogout;
+                return;
+            }
+
+            try {
+                const userDocRef = doc(db, `artifacts/${appId}/users/${user.uid}/profile`, 'data');
+                const docSnap = await getDoc(userDocRef);
+
+                let greeting = `Welcome, ${user.email}`;
+                if (docSnap.exists()) {
+                    const profile = docSnap.data();
+                    greeting = `Welcome, ${profile.jobRole}`;
+                }
+                
+                const userHTML = `
+                    <span class="text-sm text-gray-300 truncate max-w-[150px] sm:max-w-xs" title="${user.email}">${greeting}</span>
+                    <button id="logout-button" class="ml-4 text-sm font-medium text-brand-secondary hover:text-pink-400 flex-shrink-0">Logout</button>
+                `;
+                userStatusEl.innerHTML = userHTML;
+                userStatusMobileEl.innerHTML = userHTML;
+                // Re-bind click listener
+                userStatusEl.querySelector('#logout-button').onclick = handleLogout;
+                userStatusMobileEl.querySelector('#logout-button').onclick = handleLogout;
+
+            } catch (error) {
+                console.error("Error fetching user profile:", error);
+                // Fallback for UI
+                const fallbackHTML = `
+                    <span class="text-sm text-gray-300 truncate max-w-[150px] sm:max-w-xs" title="${user.email}">Welcome, ${user.email}</span>
+                    <button id="logout-button" class="ml-4 text-sm font-medium text-brand-secondary hover:text-pink-400 flex-shrink-0">Logout</button>
+                `;
+                userStatusEl.innerHTML = fallbackHTML;
+                userStatusMobileEl.innerHTML = fallbackHTML;
+                // Re-bind click listener
+                userStatusEl.querySelector('#logout-button').onclick = handleLogout;
+                userStatusMobileEl.querySelector('#logout-button').onclick = handleLogout;
+            }
+        }
+
+        /**
+         * Updates the UI for an authenticated user.
+         */
+        function updateUIForUser(user) {
+            // Show authenticated-user links
+            document.querySelectorAll('.auth-required').forEach(el => el.classList.remove('hidden'));
+            // Hide guest-only links
+            document.querySelectorAll('.guest-only').forEach(el => el.classList.add('hidden'));
+            // Update user status
+            fetchUserProfile(user);
+        }
+
+        /**
+         * Updates the UI for a guest (signed-out) user.
+         */
+        function updateUIForGuest() {
+            // Hide authenticated-user links
+            document.querySelectorAll('.auth-required').forEach(el => el.classList.add('hidden'));
+            // Show guest-only links
+            document.querySelectorAll('.guest-only').forEach(el => el.classList.remove('hidden'));
+            // Update user status
+            const guestHTML = `<button class="nav-link guest-only" data-page="auth-page">Login / Register</button>`;
+            document.getElementById('user-status').innerHTML = guestHTML;
+            document.getElementById('user-status-mobile-content').innerHTML = guestHTML;
+            // Re-bind click listener
+            document.getElementById('user-status').querySelector('.nav-link').onclick = (e) => navigateTo(e.currentTarget.dataset.page);
+            document.getElementById('user-status-mobile-content').querySelector('.nav-link').onclick = (e) => navigateTo(e.currentTarget.dataset.page);
+        }
+
+        /**
+         * Toggles between Login and Register forms.
+         */
+        function toggleAuthForm(formToShow) {
+            if (formToShow === 'register') {
+                document.getElementById('auth-form-login').classList.add('hidden');
+                document.getElementById('auth-form-register').classList.remove('hidden');
+                document.getElementById('auth-toggle-login').classList.remove('bg-brand-primary', 'text-white');
+                document.getElementById('auth-toggle-register').classList.add('bg-brand-primary', 'text-white');
+            } else {
+                document.getElementById('auth-form-register').classList.add('hidden');
+                document.getElementById('auth-form-login').classList.remove('hidden');
+                document.getElementById('auth-toggle-register').classList.remove('bg-brand-primary', 'text-white');
+                document.getElementById('auth-toggle-login').classList.add('bg-brand-primary', 'text-white');
+            }
+        }
+
+        // --- FIRESTORE DATA HANDLING ---
+
+        /**
+         * Initializes mock data if the collections are empty.
+         */
+        async function initializeMockData() {
+            if (!isAuthReady) {
+                 console.log("Auth not ready, skipping mock data init.");
+                 return;
+            }
+            try {
+                // Check for tech categories
+                const techRef = collection(db, `artifacts/${appId}/public/data/cookware_tech`);
+                const techQuery = query(techRef);
+                const techSnapshot = await getDocs(techQuery);
+                
+                if (techSnapshot.empty) {
+                    console.log("Initializing mock tech categories...");
+                    const mockTech = [
+                        { title: "Smart-Heat AI Pans", description: "Cookware that uses AI to maintain perfect temperature distribution, preventing burning and ensuring even cooking.", icon: "zap" },
+                        { title: "Nano-Material Coatings", description: "Next-generation non-stick surfaces developed with material science for extreme durability and 100% food safety.", icon: "flask-conical" },
+                        { title: "IoT-Enabled Ovens", description: "Smart ovens that connect to our platform, allowing for AI-guided recipes and remote monitoring.", icon: "smartphone" },
+                        { title: "3D Printed Cookware", description: "On-demand, custom-designed cookware using advanced, food-safe alloys and ceramics, all 'Made in India'.", icon: "printer" },
+                        { title: "ML-Powered Material Science", description: "Using machine learning to simulate and discover new materials for cookware that are lighter, stronger, and more efficient.", icon: "brain-circuit" },
+                        { title: "NLP Recipe Generation", description: "Our AI Assistant can generate novel recipes based on ingredients you have, optimized for our smart cookware.", icon: "combine" },
+                        { title: "Quantum-Secure Backend", description: "Enterprise-grade data security using a 'highly Blockchain management system' for encryption and BigQuery integration.", icon: "database-zap" },
+                        { title: "Platform Security", description: "Proactive 'quantum level high security' monitoring, including dark web scanning and malware/phishing detection.", icon: "shield-alert" },
+                    ];
+                    for (const item of mockTech) {
+                        await addDoc(techRef, item);
+                    }
+                }
+
+                // Check for blog posts
+                const blogsRef = collection(db, `artifacts/${appId}/public/data/blogs`);
+                const blogsQuery = query(blogsRef);
+                const blogsSnapshot = await getDocs(blogsQuery);
+
+                if (blogsSnapshot.empty) {
+                    console.log("Initializing mock blog posts...");
+                    const mockBlogs = [
+                        { title: "The Rise of Smart Kitchens in India", date: "October 28, 2025", author: "ChitraHarsha R&D", content: "The Indian kitchen is undergoing a revolution. Driven by the 'Made in India' initiative and advancements in IoT and AI, smart appliances are no longer a luxury... (Full content here)" },
+                        { title: "Material Science: The New Frontier of Cooking", date: "November 5, 2025", author: "Dr. H. Varma", content: "Forget simple Teflon. We are entering an era of nano-materials, ceramic composites, and AI-discovered alloys that promise... (Full content here)" },
+                        { title: "Compliance First: Navigating Indian Govt. Cookware Standards", date: "November 1, 2025", author: "Legal Team", content: "At ChitraHarshaVPK Ventures, compliance isn't an afterthought. Here's how we ensure every product meets and exceeds... (Full content here)" },
+                    ];
+                     for (const post of mockBlogs) {
+                        await addDoc(blogsRef, post);
+                    }
+                }
+            } catch (error) {
+                console.error("Error initializing mock data:", error);
+            }
+        }
+        
+        /**
+         * Fetches and displays Cookware Tech Categories from Firestore.
+         */
+        function fetchTechCategories() {
+            if (!isAuthReady) return; // Wait for auth
+            
+            const techContainer = document.getElementById('tech-hub-container');
+            const techRef = collection(db, `artifacts/${appId}/public/data/cookware_tech`);
+            const q = query(techRef);
+
+            const unsubscribe = onSnapshot(q, (querySnapshot) => {
+                techContainer.innerHTML = ''; // Clear existing
+                if (querySnapshot.empty) {
+                    techContainer.innerHTML = '<p class="text-gray-400">No technology categories found.</p>';
+                    return;
+                }
+                querySnapshot.forEach((doc) => {
+                    const tech = doc.data();
+                    const card = `
+                        <div class="bg-gray-800 p-6 rounded-lg shadow-lg hover:shadow-glow-primary transition-shadow duration-300">
+                            <i data-lucide="${tech.icon || 'star'}" class="w-12 h-12 text-brand-primary mb-4"></i>
+                            <h3 class="text-xl font-semibold mb-2">${tech.title}</h3>
+                            <p class="text-gray-400">${tech.description}</p>
+                        </div>
+                    `;
+                    techContainer.innerHTML += card;
+                });
+                renderIcons(); // Re-render icons after adding new elements
+            }, (error) => {
+                console.error("Error fetching tech categories:", error);
+                techContainer.innerHTML = '<p class="text-red-400">Error loading technology categories.</p>';
+            });
+            unsubscribeListeners.push(unsubscribe); // Add to cleanup list
+        }
+
+        /**
+         * Fetches and displays Blog Posts from Firestore.
+         */
+        function fetchBlogPosts() {
+            if (!isAuthReady) return; // Wait for auth
+
+            const blogsContainer = document.getElementById('blogs-container');
+            const blogsRef = collection(db, `artifacts/${appId}/public/data/blogs`);
+            const q = query(blogsRef);
+
+            const unsubscribe = onSnapshot(q, (querySnapshot) => {
+                blogsContainer.innerHTML = ''; // Clear existing
+                if (querySnapshot.empty) {
+                    blogsContainer.innerHTML = '<p class="text-gray-400">No blog posts found.</p>';
+                    return;
+                }
+                querySnapshot.forEach((doc) => {
+                    const post = doc.data();
+                    const card = `
+                        <div class="bg-gray-800 rounded-lg shadow-lg overflow-hidden">
+                            <div class="p-6">
+                                <h3 class="text-xl font-semibold mb-2">${post.title}</h3>
+                                <p class="text-sm text-gray-500 mb-4">By ${post.author} on ${post.date}</p>
+                                <p class="text-gray-400 mb-4">${post.content.substring(0, 100)}...</p>
+                                <button class="read-more-btn text-brand-primary font-medium hover:text-indigo-400" data-title="${post.title}" data-content="${post.content}">
+                                    Read More &rarr;
+                                </button>
+                            </div>
+                        </div>
+                    `;
+                    blogsContainer.innerHTML += card;
+                });
+                
+                // Add event listeners to "Read More" buttons
+                document.querySelectorAll('.read-more-btn').forEach(btn => {
+                    btn.addEventListener('click', () => {
+                        showPageViewer(btn.dataset.title, btn.dataset.content);
+                    });
+                });
+            }, (error) => {
+                console.error("Error fetching blog posts:", error);
+                blogsContainer.innerHTML = '<p class="text-red-400">Error loading blog posts.</p>';
+            });
+            unsubscribeListeners.push(unsubscribe); // Add to cleanup list
+        }
+
+        // --- GEMINI AI ASSISTANT (NLP/ML) ---
+
+        /**
+         * Exponential backoff for API calls.
+         * @param {function} apiCallFunction - The async function to call.
+         * @param {number} maxRetries - Maximum number of retries.
+         */
+        async function exponentialBackoff(apiCallFunction, maxRetries = 5) {
+            let delay = 1000; // 1 second
+            for (let i = 0; i < maxRetries; i++) {
+                try {
+                    return await apiCallFunction();
+                } catch (error) {
+                    if (error.status === 429 || error.status >= 500) {
+                        // Throttling or server error
+                        console.warn(`API call failed (attempt ${i + 1}/${maxRetries}). Retrying in ${delay}ms...`);
+                        await new Promise(resolve => setTimeout(resolve, delay));
+                        delay *= 2; // Double the delay
+                    } else {
+                        // Other error (e.g., 400 Bad Request)
+                        throw error; // Don't retry
+                    }
+                }
+            }
+            throw new Error("API call failed after maximum retries.");
+        }
+
+        /**
+         * Main function to call the Gemini API.
+         * @param {string} userQuery - The user's prompt.
+         */
+        async function callGeminiAPI(userQuery) {
+            // Add user query to local history
+            messageHistory.push({ role: "user", parts: [{ text: userQuery }] });
+
+            const payload = {
+                contents: messageHistory,
+                systemInstruction: {
+                    parts: [{ text: AI_SYSTEM_PROMPT }]
+                },
+                // Enable Google Search grounding
+                tools: [{ "google_search": {} }],
+            };
+
+            const apiCallFunction = async () => {
+                const response = await fetch(API_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                if (!response.ok) {
+                    const errorBody = await response.text();
+                    console.error("API Error Body:", errorBody);
+                    throw new Error(`API Error: ${response.status} ${response.statusText}`);
+                }
+                return response.json();
+            };
+
+            try {
+                const result = await exponentialBackoff(apiCallFunction);
+                const candidate = result.candidates?.[0];
+
+                if (candidate && candidate.content?.parts?.[0]?.text) {
+                    const aiText = candidate.content.parts[0].text;
+                    
+                    // Add AI response to local history
+                    messageHistory.push({ role: "model", parts: [{ text: aiText }] });
+
+                    // Extract grounding sources
+                    let sources = [];
+                    const groundingMetadata = candidate.groundingMetadata;
+                    if (groundingMetadata && groundingMetadata.groundingAttributions) {
+                        sources = groundingMetadata.groundingAttributions
+                            .map(attr => ({
+                                uri: attr.web?.uri,
+                                title: attr.web?.title,
+                            }))
+                            .filter(source => source.uri && source.title);
+                    }
+                    
+                    return { text: aiText, sources: sources };
+                } else {
+                    console.error("Invalid API response structure:", result);
+                    throw new Error("Received an invalid response from the AI assistant.");
+                }
+            } catch (error) {
+                console.error("Error calling Gemini API:", error);
+                return { text: "I'm sorry, I encountered an error and cannot respond at this time. Please try again later.", sources: [] };
+            }
+        }
+        
+        /**
+         * Handles sending an AI chat message.
+         */
+        async function handleSendMessage() {
+            const input = document.getElementById('chat-input');
+            const userMessage = input.value.trim();
+            if (!userMessage) return;
+
+            displayMessage('user', userMessage);
+            input.value = ''; // Clear input
+            document.getElementById('chat-send-btn').disabled = true;
+            displayLoadingIndicator(true);
+
+            // Call the AI
+            const { text: aiResponse, sources } = await callGeminiAPI(userMessage);
+
+            // Save chat to Firestore
+            if (userId && !auth.currentUser.isAnonymous) {
+                await saveChatMessage('user', userMessage);
+                await saveChatMessage('model', aiResponse, sources);
+            }
+
+            // Display AI response
+            displayLoadingIndicator(false);
+            displayMessage('model', aiResponse, sources);
+            document.getElementById('chat-send-btn').disabled = false;
+        }
+
+        /**
+         * Displays a message in the chat window.
+         * @param {string} sender - 'user' or 'model'.
+         * @param {string} message - The text content.
+         * @param {Array} sources - Array of source objects {uri, title}.
+         */
+        function displayMessage(sender, message, sources = []) {
+            const chatWindow = document.getElementById('chat-window');
+            const messageEl = document.createElement('div');
+            
+            let sourceHTML = '';
+            if (sources.length > 0) {
+                sourceHTML = '<div class="mt-3 pt-3 border-t border-gray-600"><h4 class="text-xs font-semibold text-gray-400 mb-1">Sources:</h4><ul class="list-disc list-inside text-xs">';
+                sources.forEach((source, index) => {
+                    sourceHTML += `<li class="truncate"><a href="${source.uri}" target="_blank" rel="noopener noreferrer" class="text-indigo-300 hover:text-indigo-200">${index + 1}. ${source.title}</a></li>`;
+                });
+                sourceHTML += '</ul></div>';
+            }
+
+            if (sender === 'user') {
+                messageEl.className = 'flex justify-end mb-4';
+                messageEl.innerHTML = `
+                    <div class="bg-brand-primary text-white p-3 rounded-lg max-w-xs md:max-w-md shadow-md">
+                        ${message.replace(/\n/g, '<br>')}
+                    </div>
+                `;
+            } else {
+                messageEl.className = 'flex justify-start mb-4';
+                messageEl.innerHTML = `
+                    <div class="bg-gray-700 text-gray-200 p-3 rounded-lg max-w-xs md:max-w-md shadow-md">
+                        ${message.replace(/\n/g, '<br>')}
+                        ${sourceHTML}
+                    </div>
+                `;
+            }
+            
+            chatWindow.appendChild(messageEl);
+            chatWindow.scrollTop = chatWindow.scrollHeight; // Auto-scroll
+        }
+        
+        /**
+         * Shows or hides the chat loading indicator.
+         */
+        function displayLoadingIndicator(isLoading) {
+            const indicator = document.getElementById('chat-loading');
+            if (isLoading) {
+                indicator.classList.remove('hidden');
+            } else {
+                indicator.classList.add('hidden');
+            }
+        }
+
+        /**
+         * Saves chat message to Firestore.
+         */
+        async function saveChatMessage(sender, message, sources = []) {
+            if (!userId || auth.currentUser.isAnonymous) return; // Don't save for guests
+
+            try {
+                if (!currentChatId) {
+                    // Create a new chat session doc
+                    const chatSessionRef = collection(db, `artifacts/${appId}/users/${userId}/ai_chats`);
+                    const newChatDoc = await addDoc(chatSessionRef, {
+                        startedAt: new Date().toISOString(),
+                        firstMessage: message.substring(0, 50)
+                    });
+                    currentChatId = newChatDoc.id;
+                }
+
+                // Add the message to the subcollection
+                const messagesRef = collection(db, `artifacts/${appId}/users/${userId}/ai_chats/${currentChatId}/messages`);
+                await addDoc(messagesRef, {
+                    sender: sender,
+                    message: message,
+                    sources: sources,
+                    timestamp: new Date().toISOString()
+                });
+
+            } catch (error) {
+                console.error("Error saving chat message:", error);
+            }
+        }
+        
+        /**
+         * Loads content for static pages (Privacy, Terms, etc.)
+         */
+        function loadStaticPageContent(pageName) {
+            const content = {
+                'privacy': {
+                    title: "Privacy Policy",
+                    body: "Our commitment at The ChitraHarshaVPK Ventures ('Ãgni') is to uphold the trust of our users. This platform operates in full compliance with all applicable Indian Government rules, regulations, and data protection acts. \
+                        \n\n**1. Data Collection:**\nWe collect data necessary for user registration (email, job role) and platform operation. All user data is stored on secure cloud databases, adhering to data localization norms as specified by the Government of India. \
+                        \n\n**2. AI & NLP:**\nOur AI Assistant processes queries to provide information. These queries may be logged to improve service, but are anonymized. \
+                        \n\n**3. High-Level Security:**\nWe employ 'quantum level high security' measures, including data encryption through a 'highly Blockchain management system', to protect all user data. \
+                        \n\n**4. Proactive Monitoring:**\nOur security protocols include active 'dark web monitoring' and malware/phishing detection systems, ensuring full compliance with standards set by Google and other web platforms. \
+                        \n\n**5. Data Usage:**\nYour data is used to provide and improve our services and will not be shared with third parties without your explicit consent, except as required by law."
+                },
+                'terms': {
+                    title: "Terms & Conditions",
+                    body: "Welcome to The ChitraHarsha Ãgni, a 'Made in India' platform by ChitraHarshaVPK Ventures. \
+                        \n\n**1. Acceptance of Terms:**\nBy using this platform, you agree to be bound by these Terms & Conditions and all applicable Indian laws and regulations. \
+                        \n\n**2. Service:**\nWe provide a platform for cookware technology development, research, and interaction. This includes access to our AI Assistant, blog content, and community features. \
+                        \n\n**3. User Conduct:**\nUsers must not use this platform for any unlawful purpose. Users registering for professional roles (Designer, Scientist) must provide accurate information. \
+                        \n\n**4. Freemium Model:**\nAccess to basic features is free. 'Pro' and 'Enterprise' tiers (paid via The ChitraHarsha VPK Pay or CHC Cryptocurrency) unlock advanced AI/ML modeling tools and commercial support. \
+                        \n\n**5. Intellectual Property:**\nAll content on this platform is the property of ChitraHarshaVPK Ventures or its licensors."
+                },
+                'faq': {
+                    title: "Frequently Asked Questions (FAQs)",
+                    body: "<b>Q: What is The ChitraHarsha Ãgni?</b> \
+                        \nA: It's a high-tech platform by ChitraHarshaVPK Ventures, dedicated to the development of next-generation cookware. It's a 'Made in India' initiative combining AI, ML, and NLP to innovate in the kitchen. \
+                        \n\n<b>Q: Is my data secure?</b> \
+                        \nA: Yes. We consider security our top priority. We use Google Cloud and other secure databases with 'quantum level high security' and encryption managed by a 'highly Blockchain management system'. Our systems are designed with features for active 'dark web monitoring' and malware/phishing protection, adhering to all Indian data laws and security best practices recognized by platforms like Google. \
+                        \n\n<b>Q: What is the 'AI Assistant'?</b> \
+                        \nA: It's an NLP-powered (like Gemini) chatbot that can answer questions about cookware, material science, and even help you with recipes. It uses Google Search for the latest information. \
+                        \n\n<b>Q: What are the 'Job Roles' at registration?</b> \
+                        \nA: Our platform is for everyone, from Home Cooks to professional Material Scientists and Designers, as well as roles within our venture like Finance, HR, and R&D. Selecting a role tailors your experience."
+                },
+                'about': {
+                    title: "About Us",
+                    body: "The ChitraHarsha Ãgni is a flagship 'Made in India' platform from The ChitraHarshaVPK Ventures. \
+                        \n\nOur mission is to revolutionize the culinary world by merging advanced technology with everyday cookware. We are a team of researchers, data scientists, engineers, and culinary experts dedicated to building the future of the kitchen. \
+                        \n\nWe leverage the latest in AI/ML, NLP, and material science to create products that are not only 'smart' but also safe, durable, and compliant with all Indian Government regulations. Our work is built on a secure cloud-native backend, ensuring our innovations are both future-ready and ready for commercial use."
+                },
+                'contact': {
+                    title: "Get in Touch",
+                    body: "We'd love to hear from you.\n\nFor inquiries, partnerships, or support, please contact us:\n\nEmail: contact@chitrakashavpk.ventures\n\nAddress: [Your Company Address, India]\n\nThis platform is a proud 'Made in India' initiative by The ChitraHarshaVPK Ventures."
+                },
+                'translate': {
+                    title: "Multi-Language Support",
+                    body: "As per your request, multi-language transcript features are currently in development.\n\nThis feature will leverage advanced NLP models to provide real-time translation and content localization to make The ChitraHarsha Ãgni platform accessible to all users."
+                }
+            };
+            
+            const pageData = content[pageName];
+            if (pageData) {
+                showPageViewer(pageData.title, pageData.body);
+            }
+        }
+
+
+        // --- DOM CONTENT LOADED (MAIN) ---
+        
+        document.addEventListener('DOMContentLoaded', () => {
+            initializeFirebase().then(() => {
+                // Wait for auth to be ready before initializing data
+                const authCheckInterval = setInterval(() => {
+                    if (isAuthReady) {
+                        clearInterval(authCheckInterval);
+                        initializeMockData(); // Now safe to call
+                    }
+                }, 100);
+            });
+
+            // Setup navigation
+            document.querySelectorAll('.nav-link').forEach(link => {
+                link.addEventListener('click', (e) => {
+                    e.preventDefault();
+                    const pageId = e.currentTarget.dataset.page;
+                    navigateTo(pageId);
+                });
+            });
+
+            // Setup static page links (footer)
+            document.querySelectorAll('.static-page-link').forEach(link => {
+                link.addEventListener('click', (e) => {
+                    e.preventDefault();
+                    const pageName = e.currentTarget.dataset.page;
+                    loadStaticPageContent(pageName);
+                });
+            });
+
+            // Setup special static links (header)
+            document.getElementById('translate-btn').onclick = (e) => {
+                e.preventDefault();
+                loadStaticPageContent('translate');
+            };
+
+            // Setup modal close buttons
+            document.getElementById('modal-close-btn').onclick = closeModal;
+            document.getElementById('page-viewer-close-btn').onclick = closePageViewer;
+            document.getElementById('mobile-menu-btn').onclick = toggleMobileMenu;
+            
+            // Setup Auth forms
+            document.getElementById('auth-form-register').onsubmit = handleRegister;
+            document.getElementById('auth-form-login').onsubmit = handleLogin;
+            document.getElementById('auth-toggle-login').onclick = () => toggleAuthForm('login');
+            document.getElementById('auth-toggle-register').onclick = () => toggleAuthForm('register');
+
+            // Setup AI Chat
+            document.getElementById('chat-send-btn').onclick = handleSendMessage;
+            document.getElementById('chat-input').onkeyup = (e) => {
+                if (e.key === 'Enter') handleSendMessage();
+            };
+
+            // Initial state
+            navigateTo('home-page');
+            renderIcons();
+        });
+    </script>
+
+    <style>
+        /* Custom scrollbar */
+        ::-webkit-scrollbar {
+            width: 8px;
+        }
+        ::-webkit-scrollbar-track {
+            background: #1f2937; /* gray-800 */
+        }
+        ::-webkit-scrollbar-thumb {
+            background: #4f46e5; /* brand-primary */
+            border-radius: 4px;
+        }
+        ::-webkit-scrollbar-thumb:hover {
+            background: #4338ca; /* darker indigo */
+        }
+        /* Page transition placeholder (Tailwind handles this) */
+        .page-content {
+            animation: fadeIn 0.3s ease-in-out;
+        }
+        @keyframes fadeIn {
+            from { opacity: 0; transform: translateY(10px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+    </style>
+
+</head>
+<body class="bg-gray-900 text-gray-200 font-inter antialiased">
+
+    <!-- Main Application Wrapper -->
+    <div class="min-h-screen flex flex-col">
+
+        <!-- Header -->
+        <header class="bg-gray-900/80 backdrop-blur-md sticky top-0 z-50 border-b border-gray-700">
+            <nav class="container mx-auto px-4 sm:px-6 lg:px-8">
+                <div class="flex items-center justify-between h-16">
+                    <!-- Logo / Brand -->
+                    <div class="flex-shrink-0 flex items-center">
+                        <i data-lucide="sparkles" class="h-8 w-8 text-brand-primary"></i>
+                        <span class="ml-2 text-xl font-bold text-white">
+                            The ChitraHarsha <span class="text-brand-primary">Ãgni</span>
+                        </span>
+                        <img src="https://placehold.co/100x40/000000/ffffff?text=Made+in+India&font=inter" 
+                             alt="Made in India" class="h-6 ml-3"
+                             onerror="this.src='https://placehold.co/100x40/1f2937/ffffff?text=Made+in+India'">
+                    </div>
+
+                    <!-- Desktop Navigation -->
+                    <div class="hidden md:flex md:items-center md:space-x-4">
+                        <button class="nav-link px-3 py-2 rounded-md text-sm font-medium text-gray-300 hover:bg-gray-700 hover:text-white" data-page="home-page">Home</button>
+                        <button class="nav-link px-3 py-2 rounded-md text-sm font-medium text-gray-300 hover:bg-gray-700 hover:text-white" data-page="tech-hub-page">Tech Hub</button>
+                        <button class="nav-link auth-required hidden px-3 py-2 rounded-md text-sm font-medium text-gray-300 hover:bg-gray-700 hover:text-white" data-page="ai-assistant-page">Ãgni AI Assistant</button>
+                        <button class="nav-link px-3 py-2 rounded-md text-sm font-medium text-gray-300 hover:bg-gray-700 hover:text-white" data-page="market-page">Market Tracker</button>
+                        <button class="nav-link px-3 py-2 rounded-md text-sm font-medium text-gray-300 hover:bg-gray-700 hover:text-white" data-page="blogs-page">Blogs</button>
+                    </div>
+
+                    <!-- User Status / Login (Desktop) -->
+                    <div class="hidden md:flex items-center space-x-3">
+                        <button id="translate-btn" class="p-2 rounded-md text-gray-400 hover:bg-gray-700 hover:text-white" title="Translate (Feature in Development)">
+                            <i data-lucide="languages" class="w-5 h-5"></i>
+                        </button>
+                        <div id="user-status" class="flex items-center">
+                            <!-- This will be populated by JS -->
+                            <button class="nav-link guest-only px-3 py-2 rounded-md text-sm font-medium text-gray-300 hover:bg-gray-700 hover:text-white" data-page="auth-page">Login / Register</button>
+                        </div>
+                    </div>
+
+                    <!-- Mobile Menu Button -->
+                    <div class="md:hidden flex items-center">
+                        <button id="mobile-menu-btn" type="button" class="inline-flex items-center justify-center p-2 rounded-md text-gray-400 hover:text-white hover:bg-gray-700 focus:outline-none focus:ring-2 focus:ring-inset focus:ring-white" aria-controls="mobile-menu" aria-expanded="false">
+                            <span class="sr-only">Open main menu</span>
+                            <i data-lucide="menu" class="block h-6 w-6"></i>
+                        </button>
+                    </div>
+                </div>
+            </nav>
+
+            <!-- Mobile Menu (Dropdown) -->
+            <div id="mobile-menu" class="md:hidden hidden border-t border-gray-700">
+                <div class="px-2 pt-2 pb-3 space-y-1 sm:px-3">
+                    <button class="nav-link block w-full text-left px-3 py-2 rounded-md text-base font-medium text-gray-300 hover:bg-gray-700 hover:text-white" data-page="home-page">Home</button>
+                    <button class="nav-link block w-full text-left px-3 py-2 rounded-md text-base font-medium text-gray-300 hover:bg-gray-700 hover:text-white" data-page="tech-hub-page">Tech Hub</button>
+                    <button class="nav-link auth-required hidden block w-full text-left px-3 py-2 rounded-md text-base font-medium text-gray-300 hover:bg-gray-700 hover:text-white" data-page="ai-assistant-page">Ãgni AI Assistant</button>
+                    <button class="nav-link block w-full text-left px-3 py-2 rounded-md text-base font-medium text-gray-300 hover:bg-gray-700 hover:text-white" data-page="market-page">Market Tracker</button>
+                    <button class="nav-link block w-full text-left px-3 py-2 rounded-md text-base font-medium text-gray-300 hover:bg-gray-700 hover:text-white" data-page="blogs-page">Blogs</button>
+                </div>
+                <!-- User Status (Mobile) -->
+                <div class="pt-4 pb-3 border-t border-gray-700 px-2">
+                     <div id="user-status-mobile-content" class="flex items-center px-3">
+                        <!-- This will be populated by JS -->
+                    </div>
+                </div>
+            </div>
+        </header>
+
+        <!-- Main Content -->
+        <main class="flex-grow container mx-auto px-4 sm:px-6 lg:px-8 py-8 md:py-12">
+
+            <!-- Home Page -->
+            <section id="home-page" class="page-content">
+                <!-- Hero Section -->
+                <div class="text-center py-16 md:py-24 rounded-lg bg-gray-800 shadow-xl overflow-hidden relative">
+                    <div class="absolute inset-0 bg-gradient-to-br from-brand-primary/20 to-brand-secondary/20 opacity-50"></div>
+                    <div class="absolute top-1/2 left-1/2 w-96 h-96 bg-brand-primary rounded-full filter blur-3xl opacity-20 -translate-x-1/2 -translate-y-1/2"></div>
+                    <div class="relative z-10">
+                        <h1 class="text-4xl md:text-6xl font-extrabold text-white leading-tight mb-4">
+                            The Future of Cookware.
+                        </h1>
+                        <h2 class="text-3xl md:text-5xl font-bold text-brand-primary mb-6">
+                            Made in India.
+                        </h2>
+                        <p class="text-lg md:text-xl text-gray-300 max-w-2xl mx-auto mb-8">
+                            Harnessing AI, ML, and Material Science to revolutionize your kitchen, all under the ChitraHarshaVPK Ventures initiative.
+                        </p>
+                        <button class="nav-link bg-brand-primary text-white font-bold py-3 px-8 rounded-full shadow-lg shadow-brand-primary/50 hover:bg-indigo-500 transition-all duration-300 transform hover:scale-105" data-page="tech-hub-page">
+                            Explore Our Technology
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Features Section -->
+                <div class="mt-16">
+                    <h3 class="text-3xl font-bold text-center mb-12">The Ãgni Platform</h3>
+                    <div class="grid md:grid-cols-2 lg:grid-cols-4 gap-8">
+                        <div class="bg-gray-800 p-6 rounded-lg shadow-md text-center">
+                            <i data-lucide="brain-circuit" class="w-12 h-12 text-brand-primary mx-auto mb-4"></i>
+                            <h4 class="text-xl font-semibold mb-2">AI-Driven Design</h4>
+                            <p class="text-gray-400 text-sm">Using advanced ML models to design hyper-efficient cookware.</p>
+                        </div>
+                        <div class="bg-gray-800 p-6 rounded-lg shadow-md text-center">
+                            <i data-lucide="combine" class="w-12 h-12 text-brand-primary mx-auto mb-4"></i>
+                            <h4 class="text-xl font-semibold mb-2">NLP Recipe Assistant</h4>
+                            <p class="text-gray-400 text-sm">Our "Gemini-like" AI assistant understands your needs and ingredients.</p>
+                        </div>
+                        <div class="bg-gray-800 p-6 rounded-lg shadow-md text-center">
+                            <i data-lucide="shield-alert" class="w-12 h-12 text-brand-primary mx-auto mb-4"></i>
+                            <h4 class="text-xl font-semibold mb-2">High-Level Security</h4>
+                            <p class="text-gray-400 text-sm">Dark web monitoring, malware/phishing protection, and platform compliance.</p>
+                        </div>
+                        <div class="bg-gray-800 p-6 rounded-lg shadow-md text-center">
+                            <i data-lucide="shield-check" class="w-12 h-12 text-brand-primary mx-auto mb-4"></i>
+                            <h4 class="text-xl font-semibold mb-2">Indian Govt. Compliance</h4>
+                            <p class="text-gray-400 text-sm">Built to meet and exceed all 'Made in India' policies and regulations.</p>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Freemium Model Section -->
+                <div class="mt-16 bg-gray-800 rounded-lg shadow-xl p-8 md:p-12">
+                    <h3 class="text-3xl font-bold text-center mb-8">Platform Access Tiers</h3>
+                    <p class="text-center text-gray-400 max-w-xl mx-auto mb-12">
+                        As requested, our platform operates on a freemium model. Choose the plan that's right for you.
+                    </p>
+                    <div class="grid md:grid-cols-3 gap-8">
+                        <!-- Basic Plan -->
+                        <div class="border border-gray-700 rounded-lg p-6 flex flex-col">
+                            <h4 class="text-xl font-semibold mb-2">Basic (Freemium)</h4>
+                            <p class="text-gray-400 mb-4">For home cooks and enthusiasts.</p>
+                            <ul class="space-y-2 text-gray-300 mb-6 flex-grow">
+                                <li class="flex items-center"><i data-lucide="check-circle" class="w-5 h-5 text-green-400 mr-2"></i>Access to Blog & Tech Hub</li>
+                                <li class="flex items-center"><i data-lucide="check-circle" class="w-5 h-5 text-green-400 mr-2"></i>Standard AI Assistant</li>
+                            </ul>
+                            <button class="nav-link w-full bg-gray-600 text-white font-medium py-2 px-4 rounded-lg hover:bg-gray-500" data-page="auth-page">Get Started</button>
+                        </div>
+                        <!-- Pro Plan -->
+                        <div class="border border-brand-primary rounded-lg p-6 flex flex-col shadow-glow-primary relative">
+                            <span class="absolute top-0 -translate-y-1/2 left-1/2 -translate-x-1/2 bg-brand-primary px-3 py-1 text-sm font-semibold rounded-full">Most Popular</span>
+                            <h4 class="text-xl font-semibold mb-2 text-brand-primary">Pro Plan</h4>
+                            <p class="text-gray-400 mb-4">For designers and researchers.</p>
+                            <ul class="space-y-2 text-gray-300 mb-6 flex-grow">
+                                <li class="flex items-center"><i data-lucide="check-circle" class="w-5 h-5 text-green-400 mr-2"></i>All Basic Features</li>
+                                <li class="flex items-center"><i data-lucide="check-circle" class="w-5 h-5 text-green-400 mr-2"></i>Advanced AI Models</li>
+                                <li class="flex items-center"><i data-lucide="check-circle" class="w-5 h-5 text-green-400 mr-2"></i>Material Simulation Access</li>
+                            </ul>
+                            <button class="nav-link w-full bg-brand-primary text-white font-medium py-2 px-4 rounded-lg hover:bg-indigo-500" data-page="auth-page">Go Pro</button>
+                        </div>
+                        <!-- Enterprise Plan -->
+                        <div class="border border-gray-700 rounded-lg p-6 flex flex-col">
+                            <h4 class="text-xl font-semibold mb-2">Enterprise</h4>
+                            <p class="text-gray-400 mb-4">For commercial manufacturing.</p>
+                            <ul class="space-y-2 text-gray-300 mb-6 flex-grow">
+                                <li class="flex items-center"><i data-lucide="check-circle" class="w-5 h-5 text-green-400 mr-2"></i>All Pro Features</li>
+                                <li class="flex items-center"><i data-lucide="check-circle" class="w-5 h-5 text-green-400 mr-2"></i>Commercial Use License</li>
+                                <li class="flex items-center"><i data-lucide="check-circle" class="w-5 h-5 text-green-400 mr-2"></i>Dedicated Support</li>
+                            </ul>
+                            <button class="nav-link w-full bg-gray-600 text-white font-medium py-2 px-4 rounded-lg hover:bg-gray-500" data-page="auth-page">Contact Sales</button>
+                        </div>
+                    </div>
+                    <p class="text-center text-xs text-gray-500 mt-6">
+                        Payments accepted via <span class="font-semibold text-gray-400">The ChitraHarsha VPK Pay (UPI)</span> and <span class="font-semibold text-gray-400">CHC Cryptocurrency</span>.
+                    </p>
+                </div>
+            </section>
+
+            <!-- Tech Hub Page -->
+            <section id="tech-hub-page" class="page-content hidden">
+                <h2 class="text-3xl font-bold mb-8">Cookware Technology Hub</h2>
+                <p class="text-lg text-gray-400 mb-8">Explore the AI and ML-driven innovations from our 'Made in India' R&D pipeline.</p>
+                <div id="tech-hub-container" class="grid md:grid-cols-2 lg:grid-cols-3 gap-6">
+                    <!-- Tech categories will be loaded here by JS from Firestore -->
+                    <div class="text-center p-8 text-gray-500">
+                        <i data-lucide="loader-2" class="w-12 h-12 animate-spin mx-auto"></i>
+                        <p>Loading Technologies...</p>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Ãgni AI Assistant Page -->
+            <section id="ai-assistant-page" class="page-content hidden auth-required">
+                <h2 class="text-3xl font-bold mb-4">Ãgni AI Assistant</h2>
+                <p class="text-lg text-gray-400 mb-6">Your NLP-powered expert for cookware, materials, and recipes. Fully grounded and up-to-date.</p>
+                
+                <div class="flex flex-col h-[60vh] bg-gray-800 rounded-lg shadow-xl overflow-hidden">
+                    <!-- Chat Window -->
+                    <div id="chat-window" class="flex-grow p-4 md:p-6 space-y-4 overflow-y-auto">
+                        <!-- Initial Bot Message -->
+                        <div class="flex justify-start mb-4">
+                            <div class="bg-gray-700 text-gray-200 p-3 rounded-lg max-w-xs md:max-w-md shadow-md">
+                                Hello! I am Ãgni, your AI assistant. How can I help you with your high-tech culinary needs today?
+                            </div>
+                        </div>
+                        <!-- Loading Indicator -->
+                        <div id="chat-loading" class="flex justify-start mb-4 hidden">
+                            <div class="bg-gray-700 text-gray-200 p-3 rounded-lg shadow-md">
+                                <div class="flex items-center space-x-2">
+                                    <div class="w-2 h-2 bg-gray-400 rounded-full animate-pulse [animation-delay:-0.3s]"></div>
+                                    <div class="w-2 h-2 bg-gray-400 rounded-full animate-pulse [animation-delay:-0.15s]"></div>
+                                    <div class="w-2 h-2 bg-gray-400 rounded-full animate-pulse"></div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <!-- Chat Input -->
+                    <div class="p-4 md:p-6 border-t border-gray-700 bg-gray-900">
+                        <div class="flex items-center space-x-3">
+                            <input type="text" id="chat-input" placeholder="Ask about smart cookware, material science, or for a recipe..." class="flex-grow bg-gray-700 border border-gray-600 rounded-lg py-3 px-4 text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-brand-primary">
+                            <button id="chat-send-btn" class="bg-brand-primary text-white p-3 rounded-lg shadow-md hover:bg-indigo-500 transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
+                                <i data-lucide="send" class="w-6 h-6"></i>
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Market Tracker Page -->
+            <section id="market-page" class="page-content hidden">
+                <h2 class="text-3xl font-bold mb-4">Market Tracker</h2>
+                <p class="text-lg text-gray-400 mb-8">Live monitoring for Forex and Cryptocurrency markets, powered by the latest APIs.</p>
+                
+                <div class="grid lg:grid-cols-3 gap-8">
+                    <!-- Conversion Card -->
+                    <div class="lg:col-span-1 bg-gray-800 rounded-lg shadow-xl p-6">
+                        <h3 class="text-2xl font-semibold mb-6 text-white">Currency Conversion</h3>
+                        <div class="space-y-4">
+                            <div>
+                                <label for="from-currency" class="block text-sm font-medium text-gray-300 mb-1">From</label>
+                                <div class="flex">
+                                    <select class="bg-gray-700 border border-gray-600 rounded-l-lg py-2 px-3 text-white focus:outline-none focus:ring-2 focus:ring-brand-primary">
+                                        <option>USD</option>
+                                        <option>INR</option>
+                                        <option>EUR</option>
+                                        <option>CHC</option>
+                                    </select>
+                                    <input type="number" value="100" class="w-full bg-gray-900 border-t border-b border-gray-600 py-2 px-3 text-white text-right focus:outline-none focus:ring-2 focus:ring-brand-primary">
+                                </div>
+                            </div>
+                            <div class="flex justify-center">
+                                <button class="p-2 bg-gray-700 rounded-full text-brand-primary hover:bg-gray-600">
+                                    <i data-lucide="arrow-down-up" class="w-5 h-5"></i>
+                                </button>
+                            </div>
+                            <div>
+                                <label for="to-currency" class="block text-sm font-medium text-gray-300 mb-1">To</label>
+                                <div class="flex">
+                                    <select class="bg-gray-700 border border-gray-600 rounded-l-lg py-2 px-3 text-white focus:outline-none focus:ring-2 focus:ring-brand-primary">
+                                        <option>INR</option>
+                                        <option>USD</option>
+                                        <option>EUR</option>
+                                        <option>CHC</option>
+                                    </select>
+                                    <input type="text" value="8354.00" readonly class="w-full bg-gray-900 border-t border-b border-gray-600 py-2 px-3 text-white text-right focus:outline-none">
+                                </div>
+                            </div>
+                            <button class="w-full bg-brand-primary text-white font-bold py-3 px-4 rounded-lg shadow-lg shadow-brand-primary/50 hover:bg-indigo-500 transition-all duration-300">
+                                Convert
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- Live Rates -->
+                    <div class="lg:col-span-2 bg-gray-800 rounded-lg shadow-xl p-6">
+                        <h3 class="text-2xl font-semibold mb-6 text-white">Live Monitoring</h3>
+                        <!-- Note: Add JS tabs here if needed, for simplicity starting with tables -->
+                        
+                        <!-- Forex Rates -->
+                        <h4 class="text-lg font-semibold text-brand-primary mb-3">Forex Rates (vs INR)</h4>
+                        <div class="overflow-x-auto mb-6">
+                            <table class="w-full min-w-max text-left">
+                                <thead>
+                                    <tr class="border-b border-gray-700">
+                                        <th class="p-3 text-sm font-semibold text-gray-400">Pair</th>
+                                        <th class="p-3 text-sm font-semibold text-gray-400">Rate</th>
+                                        <th class="p-3 text-sm font-semibold text-gray-400">Change (24h)</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <tr class="border-b border-gray-700 hover:bg-gray-700/50">
+                                        <td class="p-3 font-medium">USD / INR</td>
+                                        <td class="p-3">83.54</td>
+                                        <td class="p-3 text-green-400">+0.12%</td>
+                                    </tr>
+                                    <tr class="border-b border-gray-700 hover:bg-gray-700/50">
+                                        <td class="p-3 font-medium">EUR / INR</td>
+                                        <td class="p-3">90.21</td>
+                                        <td class="p-3 text-red-400">-0.05%</td>
+                                    </tr>
+                                    <tr class="border-b border-gray-700 hover:bg-gray-700/50">
+                                        <td class="p-3 font-medium">GBP / INR</td>
+                                        <td class="p-3">105.78</td>
+                                        <td class="p-3 text-green-400">+0.25%</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        
+                        <!-- Crypto Rates -->
+                        <h4 class="text-lg font-semibold text-brand-secondary mb-3">Cryptocurrency Rates</h4>
+                        <div class="overflow-x-auto">
+                            <table class="w-full min-w-max text-left">
+                                <thead>
+                                    <tr class="border-b border-gray-700">
+                                        <th class="p-3 text-sm font-semibold text-gray-400">Coin</th>
+                                        <th class="p-3 text-sm font-semibold text-gray-400">Price (USD)</th>
+                                        <th class="p-3 text-sm font-semibold text-gray-400">Price (INR)</th>
+                                        <th class="p-3 text-sm font-semibold text-gray-400">Change (24h)</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <tr class="border-b border-gray-700 hover:bg-gray-700/50">
+                                        <td class="p-3 font-medium text-brand-secondary">CHC / USD</td>
+                                        <td class="p-3">150.20</td>
+                                        <td class="p-3">12,546.70</td>
+                                        <td class="p-3 text-green-400">+5.8%</td>
+                                    </tr>
+                                    <tr class="border-b border-gray-700 hover:bg-gray-700/50">
+                                        <td class="p-3 font-medium">BTC / USD</td>
+                                        <td class="p-3">68,450.00</td>
+                                        <td class="p-3">5,716,800.00</td>
+                                        <td class="p-3 text-red-400">-1.2%</td>
+                                    </tr>
+                                    <tr class="border-b border-gray-700 hover:bg-gray-700/50">
+                                        <td class="p-3 font-medium">ETH / USD</td>
+                                        <td class="p-3">3,580.00</td>
+                                        <td class="p-3">298,960.00</td>
+                                        <td class="p-3 text-green-400">+2.1%</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-xs text-gray-500 mt-4 text-right">Rates are for demonstration. Requires live API integration (e.g., Binance).</p>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Blogs Page -->
+            <section id="blogs-page" class="page-content hidden">
+                <h2 class="text-3xl font-bold mb-8">News & R&D Insights</h2>
+                <div id="blogs-container" class="grid md:grid-cols-2 lg:grid-cols-3 gap-6">
+                    <!-- Blog posts will be loaded here by JS from Firestore -->
+                    <div class="text-center p-8 text-gray-500">
+                        <i data-lucide="loader-2" class="w-12 h-12 animate-spin mx-auto"></i>
+                        <p>Loading Blog Posts...</p>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Auth Page (Login / Register) -->
+            <section id="auth-page" class="page-content hidden guest-only">
+                <div class="max-w-md mx-auto bg-gray-800 rounded-lg shadow-xl p-8">
+                    <!-- Toggle Buttons -->
+                    <div class="flex mb-6 rounded-lg bg-gray-700 p-1">
+                        <button id="auth-toggle-login" class="w-1/2 py-2 rounded-md text-sm font-medium bg-brand-primary text-white">Login</button>
+                        <button id="auth-toggle-register" class="w-1/2 py-2 rounded-md text-sm font-medium text-gray-300">Register</button>
+                    </div>
+
+                    <!-- Login Form -->
+                    <form id="auth-form-login" class="space-y-4">
+                        <div>
+                            <label for="login-email" class="block text-sm font-medium text-gray-300 mb-1">Email</label>
+                            <input type="email" id="login-email" required class="w-full bg-gray-700 border border-gray-600 rounded-lg py-2 px-3 text-white focus:outline-none focus:ring-2 focus:ring-brand-primary">
+                        </div>
+                        <div>
+                            <label for="login-password" class="block text-sm font-medium text-gray-300 mb-1">Password</label>
+                            <input type="password" id="login-password" required class="w-full bg-gray-700 border border-gray-600 rounded-lg py-2 px-3 text-white focus:outline-none focus:ring-2 focus:ring-brand-primary">
+                        </div>
+                        <p class="text-xs text-gray-400 text-center">OTP & Passkey verification features coming soon.</p>
+                        <button type="submit" class="w-full bg-brand-primary text-white font-bold py-2 px-4 rounded-lg shadow-lg shadow-brand-primary/50 hover:bg-indigo-500 transition-all duration-300">Login</button>
+                    </form>
+
+                    <!-- Register Form -->
+                    <form id="auth-form-register" class="space-y-4 hidden">
+                        <div>
+                            <label for="register-email" class="block text-sm font-medium text-gray-300 mb-1">Email</label>
+                            <input type="email" id="register-email" required class="w-full bg-gray-700 border border-gray-600 rounded-lg py-2 px-3 text-white focus:outline-none focus:ring-2 focus:ring-brand-primary">
+                        </div>
+                        <div>
+                            <label for="register-job-role" class="block text-sm font-medium text-gray-300 mb-1">Select Department / Role</label>
+                            <select id="register-job-role" required class="w-full bg-gray-700 border border-gray-600 rounded-lg py-2 px-3 text-white focus:outline-none focus:ring-2 focus:ring-brand-primary">
+                                <option value="">Select your role...</option>
+                                <optgroup label="Public Roles">
+                                    <option value="Home Cook">Home Cook / Enthusiast</option>
+                                    <option value="Cookware Designer">Cookware Designer</option>
+                                    <option value="Material Scientist">Material Scientist</option>
+                                    <option value="Commercial Partner">Commercial Partner</option>
+                                </optgroup>
+                                <optgroup label="Internal Departments (VPK Ventures)">
+                                    <option value="HR Department">HR Department</option>
+                                    <option value="Finance Department">Finance Department</option>
+                                    <option value="CEO Department">CEO Department</option>
+                                    <option value="Brainstorming Department">Brainstorming Department</option>
+                                    <option value="Data Analyst">Data Analyst</option>
+                                    <option value="Data Scientist">Data Scientist</option>
+                                    <option value="Research & Development">Research & Development</option>
+                                    <option value="Shareholder">Shareholder</option>
+                                    <option value="Interior Designer">Interior Designer</option>
+                                    <option value="Transportation">Transportation</option>
+                                </optgroup>
+                                <option value="Other">Other</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label for="register-password" class="block text-sm font-medium text-gray-300 mb-1">Password</B></label>
+                            <input type="password" id="register-password" required minlength="6" class="w-full bg-gray-700 border border-gray-600 rounded-lg py-2 px-3 text-white focus:outline-none focus:ring-2 focus:ring-brand-primary">
+                        </div>
+                        <div>
+                            <label for="register-confirm-password" class="block text-sm font-medium text-gray-300 mb-1">Confirm Password</B></label>
+                            <input type="password" id="register-confirm-password" required minlength="6" class="w-full bg-gray-700 border border-gray-600 rounded-lg py-2 px-3 text-white focus:outline-none focus:ring-2 focus:ring-brand-primary">
+                        </div>
+                        <p class="text-xs text-gray-400 text-center">OTP & Passkey verification features coming soon.</p>
+                        <button type="submit" class="w-full bg-brand-secondary text-white font-bold py-2 px-4 rounded-lg shadow-lg shadow-brand-secondary/50 hover:bg-pink-600 transition-all duration-300">Create Account</button>
+                    </form>
+                </div>
+            </section>
+            
+        </main>
+
+        <!-- Footer -->
+        <footer class="bg-gray-800 border-t border-gray-700 mt-16">
+            <div class="container mx-auto px-4 sm:px-6 lg:px-8 py-12">
+                <div class="grid md:grid-cols-3 gap-8">
+                    <!-- Get in Touch -->
+                    <div>
+                        <h5 class="text-lg font-semibold text-white mb-4">Get in Touch</h5>
+                        <p class="text-gray-400 mb-4">
+                            Part of <span class="font-semibold text-gray-300">The ChitraHarshaVPK Ventures</span>.
+                        </p>
+                        <button class="static-page-link text-brand-primary hover:text-indigo-400" data-page="contact">Contact Us</button>
+                    </div>
+                    
+                    <!-- Quick Links -->
+                    <div>
+                        <h5 class="text-lg font-semibold text-white mb-4">Quick Links</h5>
+                        <ul class="space-y-2">
+                            <li><button class="static-page-link text-gray-400 hover:text-white" data-page="about">About Us</button></li>
+                            <li><button class="static-page-link text-gray-400 hover:text-white" data-page="faq">FAQs</button></li>
+                            <li><button class="nav-link text-gray-400 hover:text-white" data-page="blogs-page">Blogs</button></li>
+                            <li><button class="nav-link text-gray-400 hover:text-white" data-page="auth-page">Register</button></li>
+                        </ul>
+                    </div>
+                    
+                    <!-- Legal & Compliance -->
+                    <div>
+                        <h5 class="text-lg font-semibold text-white mb-4">Legal & Support</h5>
+                        <ul class="space-y-2">
+                            <li><button class="static-page-link text-gray-400 hover:text-white" data-page="privacy">Privacy Policy</button></li>
+                            <li><button class="static-page-link text-gray-400 hover:text-white" data-page="terms">Terms & Conditions</button></li>
+                        </ul>
+                    </div>
+                </div>
+                
+                <!-- Bottom Bar -->
+                <div class="mt-8 pt-8 border-t border-gray-700 text-center">
+                    <p class="text-sm text-gray-500">
+                        © 2025 The ChitraHarshaVPK Ventures. All rights reserved.
+                    </p>
+                    <p class="text-xs text-gray-500 mt-2">
+                        A proud <span class="font-semibold text-gray-400">'Made in India'</span> initiative, fully compliant with all Indian Government rules, acts, and policies.
+                    </p>
+                </div>
+            </div>
+        </footer>
+
+    </div>
+
+    <!-- Message Modal (Replaces alert()) -->
+    <div id="message-modal" class="fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-50 p-4 hidden">
+        <div class="bg-gray-800 rounded-lg shadow-xl max-w-sm w-full p-6 text-center">
+            <h3 id="modal-title" class="text-xl font-semibold text-white mb-4">Notice</h3>
+            <p id="modal-message" class="text-gray-300 mb-6"></p>
+            <button id="modal-close-btn" class="bg-brand-primary text-white font-medium py-2 px-6 rounded-lg hover:bg-indigo-500">OK</button>
+        </div>
+    </div>
+    
+    <!-- Page Viewer Modal (For Blogs, Privacy, etc.) -->
+    <div id="page-viewer-modal" class="fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-50 p-4 hidden">
+        <div class="bg-gray-800 rounded-lg shadow-xl max-w-2xl w-full h-[80vh] flex flex-col">
+            <header class="p-4 border-b border-gray-700 flex justify-between items-center">
+                <h3 id="page-viewer-title" class="text-xl font-semibold text-white"></h3>
+                <button id="page-viewer-close-btn" class="text-gray-400 hover:text-white">
+                    <i data-lucide="x" class="w-6 h-6"></i>
+                </button>
+            </header>
+            <div id="page-viewer-content" class="p-6 overflow-y-auto text-gray-300 leading-relaxed">
+                <!-- Content injected by JS -->
+            </div>
+        </div>
+    </div>
+
+</body>
+</html>
